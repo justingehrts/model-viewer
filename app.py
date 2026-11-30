@@ -64,6 +64,16 @@ WEATHER_VARS = {
     # Open-Meteo's own `snowfall` assumes a fixed 7:1 ratio, so we back out the
     # model's snow liquid equivalent and apply our own ratios. See
     # compute_snowfall().
+    "snowfall_7to1": {
+        "label": "Snowfall (7:1)",
+        "unit": "in",
+        "derived": True,
+        "verify": False,
+        "daily_agg": "sum",
+        "chart_title": "Daily Snowfall Spread (7:1)",
+        "grid": {"colorscale": "Blues", "zmin": 0, "zmax_floor": 1, "spread_floor": 1,
+                 "cumulative": True, "decimals": 1}
+    },
     "snowfall_10to1": {
         "label": "Snowfall (10:1)",
         "unit": "in",
@@ -71,6 +81,16 @@ WEATHER_VARS = {
         "verify": False,
         "daily_agg": "sum",
         "chart_title": "Daily Snowfall Spread (10:1)",
+        "grid": {"colorscale": "Blues", "zmin": 0, "zmax_floor": 1, "spread_floor": 1,
+                 "cumulative": True, "decimals": 1}
+    },
+    "snowfall_13to1": {
+        "label": "Snowfall (13:1)",
+        "unit": "in",
+        "derived": True,
+        "verify": False,
+        "daily_agg": "sum",
+        "chart_title": "Daily Snowfall Spread (13:1)",
         "grid": {"colorscale": "Blues", "zmin": 0, "zmax_floor": 1, "spread_floor": 1,
                  "cumulative": True, "decimals": 1}
     },
@@ -318,7 +338,11 @@ DRIZZLE_SOURCES = [  # (row label, Open-Meteo slug, is ensemble)
 # levels the ensemble API actually returns (checked live: nothing in between
 # has data). Kuchera uses the levels up to 500 mb; Cobb uses all of them.
 # Levels a model doesn't return are simply skipped.
-SNOW_DERIVED_VARS = ("snowfall_10to1", "snowfall_kuchera", "snowfall_cobb")
+SNOW_DERIVED_VARS = ("snowfall_7to1", "snowfall_10to1", "snowfall_13to1", "snowfall_kuchera", "snowfall_cobb")
+# Fixed ratios: 10:1 is the classic rule of thumb; 13:1 is closer to the U.S. average observed ratio (Baxter et al. 2005;
+# Veals et al. 2025, where a fixed 12-13 beat 10 and the Kuchera/Cobb methods); 7:1 is the wet-snow end (and Open-Meteo's own).
+SNOW_FIXED_RATIOS = {"snowfall_7to1": 7, "snowfall_10to1": 10, "snowfall_13to1": 13}
+SNOW_METHOD_LABELS = {"snowfall_7to1": "7:1", "snowfall_10to1": "10:1", "snowfall_13to1": "13:1", "snowfall_kuchera": "Kuchera", "snowfall_cobb": "Cobb"}
 SNOW_PRESSURE_LEVELS = [1000, 925, 850, 700, 600, 500, 400, 300]
 KUCHERA_TOP_HPA = 500
 SNOW_INPUT_PARAMS = ["snowfall", "temperature_2m", "surface_pressure"] + [
@@ -439,11 +463,12 @@ def generate_mock_data(days=7):
     # Kuchera uses a fixed 14:1 here, standing in for a cold column.
     snow_swe = np.zeros(len(dates))
     snow_swe[30:50] = 0.03 * np.sin(np.linspace(0, np.pi, 20))
-    dict_det["snowfall_10to1"] = pd.DataFrame({
-        'time': dates,
-        'ECMWF Operational': snow_swe * 10 * 1.1,
-        'GFS Operational': snow_swe * 10 * 0.9
-    })
+    for _k, _r in SNOW_FIXED_RATIOS.items():
+        dict_det[_k] = pd.DataFrame({
+            'time': dates,
+            'ECMWF Operational': snow_swe * _r * 1.1,
+            'GFS Operational': snow_swe * _r * 0.9
+        })
     dict_det["snowfall_kuchera"] = pd.DataFrame({
         'time': dates,
         'ECMWF Operational': snow_swe * 14 * 1.1,
@@ -495,8 +520,9 @@ def generate_mock_data(days=7):
         dict_ens["dew_point_2m"][nickname] = df_d
 
         member_swe = {f"member_{m}": snow_swe * np.random.uniform(0.5, 1.5) for m in range(1, 31)}
-        dict_ens["snowfall_10to1"][nickname] = pd.DataFrame(
-            {'time': dates, **{k: v * 10 for k, v in member_swe.items()}})
+        for _k, _r in SNOW_FIXED_RATIOS.items():
+            dict_ens[_k][nickname] = pd.DataFrame(
+                {'time': dates, **{k: v * _r for k, v in member_swe.items()}})
         dict_ens["snowfall_kuchera"][nickname] = pd.DataFrame(
             {'time': dates, **{k: v * np.random.uniform(11, 17) for k, v in member_swe.items()}})
         dict_ens["snowfall_cobb"][nickname] = pd.DataFrame(
@@ -1291,7 +1317,7 @@ def compute_snowfall(get_param):
     if snow_api is None:
         return {}
     swe = snow_api / 7.0
-    derived = {"snowfall_10to1": swe * 10}
+    derived = {k: swe * r for k, r in SNOW_FIXED_RATIOS.items()}
 
     sfc_p = series("surface_pressure")
     f_to_c = lambda f: (f - 32) * 5 / 9
@@ -1395,6 +1421,25 @@ def grand_box_stats(df_daily):
         hi = np.where(values <= (q3 + 1.5 * iqr)[:, None], values, -np.inf).max(axis=1)
     return dict(q1=q1, median=med, q3=q3,
                 lowerfence=np.where(np.isfinite(lo), lo, np.nan), upperfence=np.where(np.isfinite(hi), hi, np.nan))
+
+
+def snow_method_spread(dict_ens_all, method_keys=SNOW_DERIVED_VARS):
+    """Cumulative Grand Ensemble median snowfall (in) per ratio method, for the method-spread panel.
+    Returns (times, {label: array}); methods no model could support are left out."""
+    out, times = {}, None
+    for key in method_keys:
+        per_model = dict_ens_all.get(key)
+        if not per_model:
+            continue
+        frames = [df.rename(columns={c: f"{name}_{c}" for c in df.columns if c != 'time'}).set_index('time')
+                  for name, df in per_model.items() if name != "Grand Ensemble"]
+        if not frames:
+            continue
+        pooled = pd.concat(frames, axis=1)
+        median = np.nan_to_num(grand_stats(pooled.reset_index())[0.5])
+        out[SNOW_METHOD_LABELS[key]] = np.cumsum(median)
+        times = pooled.index
+    return times, out
 
 
 def process_ensemble_data(dict_ens, df_det, selected_var_key="temperature_2m"):
@@ -2418,16 +2463,39 @@ if view == "Forecast":
     if selected_var_key in SNOW_DERIVED_VARS:
         st.caption(
             "Snowfall uses each model's own snow liquid equivalent (Open-Meteo's 7:1 snowfall ÷ 7). "
-            "10:1 multiplies it by 10; Kuchera uses a ratio from the warmest temperature between the surface and 500 mb; "
+            "7:1, 10:1 and 13:1 multiply it by that fixed ratio (13:1 is closer to the average observed U.S. ratio); Kuchera uses a ratio from the warmest temperature between the surface and 500 mb; "
             "Cobb weights a temperature-based ratio by upward motion in saturated layers, on 25 mb slices interpolated from "
             "Open-Meteo's pressure levels, falling back to Kuchera in hours with no saturated rising layer."
         )
-        if selected_var_key != "snowfall_10to1":
+        if selected_var_key not in SNOW_FIXED_RATIOS:
             needs = "upper-air temperatures" if selected_var_key == "snowfall_kuchera" else "full upper-air profiles"
             missing = [c for c in dict_det["snowfall_10to1"].columns if c != 'time' and c not in df_det_active.columns]
             missing += [n for n in dict_ens["snowfall_10to1"] if n not in dict_ens[selected_var_key]]
             if missing:
                 st.caption(f"Not in this view (no {needs}): {', '.join(missing)}")
+
+    if selected_var_key in SNOW_DERIVED_VARS:
+        with st.expander("Snowfall method spread (Grand Ensemble median)", expanded=False):
+            sp_times, sp_totals = snow_method_spread(dict_ens)
+            if len(sp_totals) >= 2:
+                stack = np.vstack(list(sp_totals.values()))
+                fig_sp = go.Figure()
+                fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.max(axis=0), mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False))
+                fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.min(axis=0), mode="lines", line=dict(width=0), fill="tonexty",
+                                            fillcolor="rgba(128,128,128,0.25)", hoverinfo="skip", name="Range of methods"))
+                for i, (nm, y) in enumerate(sp_totals.items()):
+                    fig_sp.add_trace(go.Scatter(x=sp_times, y=y, mode="lines", name=nm,
+                                                line=dict(width=2.5 if nm == "13:1" else 1.5, dash="solid" if ":" in nm else "dot",
+                                                          color=["#0072B2", "#56B4E9", "#009E73", "#E69F00", "#CC79A7"][i % 5])))
+                fig_sp.update_layout(title=dict(text="Storm-total snowfall by ratio method (Grand Ensemble median, cumulative)", font=dict(size=16)),
+                                     yaxis=dict(title="Snowfall (in)", rangemode="tozero", **AXIS_STYLE), xaxis=dict(tickformat="%a %m/%d %I%p", **AXIS_STYLE),
+                                     height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"))
+                st.plotly_chart(fig_sp, use_container_width=True)
+                finals = {nm: float(y[-1]) for nm, y in sp_totals.items()}
+                st.caption("Totals over the whole forecast: " + " · ".join(f"{nm} {v:.1f} in" for nm, v in finals.items())
+                           + f" — a spread of {max(finals.values()) - min(finals.values()):.1f} in from the ratio alone, before any forecast error in the model's liquid amount. "
+                           "In western-U.S. snow-board data (Veals et al. 2025) Kuchera ran high and Cobb had almost no skill, while a plain 12-13:1 did about as well as the NWS forecast; "
+                           "none of this has been checked against Ohio observations.")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 Hourly Time-Series", "📊 Daily Distribution Spread", "📋 Consensus Summary Table", "🔲 Hourly Grid", "📉 Trends"])
 
