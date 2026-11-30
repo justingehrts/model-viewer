@@ -3090,7 +3090,7 @@ if view == "Forecast":
                 cum_t, grand_cum = running_total(grand_df, start)
                 gcum = grand_stats(grand_cum)
             fig_acc = make_subplots(rows=2, cols=1, vertical_spacing=0.18, row_heights=[0.5, 0.5],
-                                    subplot_titles=(f"{window_h}-hour totals ({unit})", f"Running total since {start:%a %b %d %I %p} ({unit})"))
+                                    subplot_titles=(f"{window_h}-hour totals ({unit})", f"Running total from {start:%a %b %d %I %p} ({unit})"))
             if grand_df is not None:
                 fig_acc.add_trace(go.Bar(x=labels, y=grand_med, name="Grand Ensemble (median)", marker_color=model_color("Grand Ensemble"), legendgroup="Grand Ensemble",
                                          error_y=dict(type="data", symmetric=False, array=np.nan_to_num(grand_q75 - grand_med), arrayminus=np.nan_to_num(grand_med - grand_q25), thickness=1.5),
