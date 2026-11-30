@@ -1630,6 +1630,25 @@ def running_total(df, start):
     return df.loc[df['time'] > start, 'time'].reset_index(drop=True), out.reset_index(drop=True)
 
 
+def block_label(s, window_h):
+    """"Mon 6a–12p" (adds the end day when a block crosses midnight)."""
+    e = s + pd.Timedelta(hours=window_h)
+    return f"{s:%a} {clock_label(s)}–{(e.strftime('%a ') if e.date() != s.date() else '')}{clock_label(e)}"
+
+
+def block_total_table(df_det, dict_ens_all, start, window_h, n_blocks):
+    """Block totals per model for the Hourly Grid: deterministic models, the median of each ensemble family's member
+    totals and the Grand Ensemble (equal-share weighted) median. Returns a DataFrame, models x block labels."""
+    starts, det_blocks = accumulation_blocks(df_det, start, window_h, n_blocks)
+    rows = {c: det_blocks[c].to_numpy() for c in det_blocks.columns}
+    for name in ENS_ORDER:
+        if name != "Grand Ensemble" and name in dict_ens_all:
+            rows[name] = accumulation_blocks(dict_ens_all[name], start, window_h, n_blocks)[1].median(axis=1).to_numpy()
+    if "Grand Ensemble" in dict_ens_all:
+        rows["Grand Ensemble"] = grand_stats(accumulation_blocks(dict_ens_all["Grand Ensemble"], start, window_h, n_blocks)[1])[0.5]
+    return pd.DataFrame(rows, index=[block_label(s, window_h) for s in starts]).T.astype(float)
+
+
 def block_exceedance(blocks, thresholds):
     """Grand Ensemble chance (%) per block of reaching each threshold: equal-share weighted share of members at or above it."""
     cols = list(blocks.columns)
@@ -2935,6 +2954,29 @@ if view == "Forecast":
                 )
                 st.plotly_chart(fig_grid, use_container_width=True)
 
+                # Fixed-length block totals (same block length and start hour as the Accumulation tab, which holds the controls).
+                if grid_cfg.get("cumulative"):
+                    g_window = st.session_state.get("acc_window", 6)
+                    g_first = station_now_local(dev_mode, utc_offset_seconds).ceil('h')
+                    g_start = g_first + pd.Timedelta(hours=st.session_state.get("acc_offset", 0))
+                    g_blocks = max(2, min(int(np.ceil(GRID_HOURS / g_window)), 8))
+                    bt = block_total_table(df_det_active, dict_ens_active, g_start, g_window, g_blocks)
+                    bt = bt.loc[[m for m in models if m in bt.index] + (["Grand Ensemble"] if "Grand Ensemble" in bt.index and "Grand Ensemble" not in models else [])]
+                    if not bt.empty and bt.notna().any().any():
+                        zb = bt.values.astype(float)
+                        fig_blk = go.Figure(go.Heatmap(
+                            x=list(bt.columns), y=list(bt.index), z=zb, text=format_cells(zb),
+                            texttemplate="%{text}", textfont=dict(size=13), colorscale=grid_cfg["colorscale"], zmin=0,
+                            zmax=max(float(np.nanmax(zb)), float(grid_cfg.get("zmax_floor", 0)), 1e-9), xgap=2, ygap=1,
+                            colorbar=dict(title=f"{g_window}-h total ({unit})", len=0.8, y=1, yanchor="top"),
+                            hovertemplate=f"%{{y}}<br>%{{x}}<br><b>%{{z:.{decimals + 1}f}} {unit}</b><extra></extra>"))
+                        fig_blk.update_yaxes(autorange="reversed", showgrid=False, tickfont=dict(size=12))
+                        fig_blk.update_xaxes(side="top", showgrid=False)
+                        fig_blk.update_layout(title=dict(text=f"{g_window}-hour block totals from {g_start:%a %b %d %I %p} ({unit})", font=dict(size=16)),
+                                              height=150 + 38 * len(bt), margin=dict(l=10, r=10, t=90, b=10))
+                        st.plotly_chart(fig_blk, use_container_width=True)
+                        st.caption("Totals for fixed blocks; change the block length and start hour in the 💧 Accumulation tab. Ensemble families show the median of their members' block totals.")
+
 
     # --- TAB 5: TRENDS (TEMPERATURE) ---
     with tab5:
@@ -3071,10 +3113,7 @@ if view == "Forecast":
             n_blocks = min(n_blocks, int(((data_end - start) / pd.Timedelta(hours=1)) // window_h) or 1)
             starts, det_blocks = accumulation_blocks(df_det_active, start, window_h, n_blocks)
 
-            def block_label(s):
-                e = s + pd.Timedelta(hours=window_h)
-                return f"{s:%a} {clock_label(s)}–{(e.strftime('%a ') if e.date() != s.date() else '')}{clock_label(e)}"
-            labels = [block_label(s) for s in starts]
+            labels = [block_label(s, window_h) for s in starts]
 
             # Ensemble blocks (members) and per-family medians; Grand Ensemble summarized with equal-share weights.
             fam_blocks, fam_cum, fam_times = {}, {}, None
