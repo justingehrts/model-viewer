@@ -2269,10 +2269,13 @@ with st.sidebar:
         forecast_days = st.slider("Forecast Horizon (Days)", min_value=3, max_value=14, value=7)
         
         if view == "Forecast":
+            # One "Snowfall" entry; the ratio method is picked below the form (instant, the data for every method is already loaded).
+            param_options = [k for k in WEATHER_VARS if k not in SNOW_DERIVED_VARS]
+            param_options.insert(param_options.index("wind_speed_10m"), "snowfall")
             selected_var_key = st.selectbox(
                 "Forecast Parameter",
-                options=list(WEATHER_VARS.keys()),
-                format_func=lambda x: WEATHER_VARS[x]["label"],
+                options=param_options,
+                format_func=lambda x: "Snowfall" if x == "snowfall" else WEATHER_VARS[x]["label"],
                 key="selected_var_key"
             )
         else:
@@ -2282,6 +2285,12 @@ with st.sidebar:
         
         submitted = st.form_submit_button("🚀 Load / Update Forecast", use_container_width=True)
 
+    if selected_var_key == "snowfall":
+        selected_var_key = st.radio(
+            "Snowfall ratio", list(SNOW_DERIVED_VARS), index=list(SNOW_DERIVED_VARS).index("snowfall_10to1"),
+            format_func=lambda k: SNOW_METHOD_LABELS[k], key="snow_method",
+            help="How the model's liquid equivalent is turned into snow depth: a fixed ratio, Kuchera (warmest temperature in the column) "
+                 "or Cobb (weighted by upward motion in saturated layers).")
     var_cfg = WEATHER_VARS[selected_var_key]
 
     # NCEI normals underlay: air temperature only, and only for stations that
