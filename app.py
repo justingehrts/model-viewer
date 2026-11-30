@@ -2483,29 +2483,6 @@ if view == "Forecast":
             if missing:
                 st.caption(f"Not in this view (no {needs}): {', '.join(missing)}")
 
-    if selected_var_key in SNOW_DERIVED_VARS:
-        with st.expander("Snowfall method spread (Grand Ensemble median)", expanded=False):
-            sp_times, sp_totals = snow_method_spread(dict_ens)
-            if len(sp_totals) >= 2:
-                stack = np.vstack(list(sp_totals.values()))
-                fig_sp = go.Figure()
-                fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.max(axis=0), mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False))
-                fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.min(axis=0), mode="lines", line=dict(width=0), fill="tonexty",
-                                            fillcolor="rgba(128,128,128,0.25)", hoverinfo="skip", name="Range of methods"))
-                for i, (nm, y) in enumerate(sp_totals.items()):
-                    fig_sp.add_trace(go.Scatter(x=sp_times, y=y, mode="lines", name=nm,
-                                                line=dict(width=2.5 if nm == "13:1" else 1.5, dash="solid" if ":" in nm else "dot",
-                                                          color=["#0072B2", "#56B4E9", "#009E73", "#E69F00", "#CC79A7"][i % 5])))
-                fig_sp.update_layout(title=dict(text="Storm-total snowfall by ratio method (Grand Ensemble median, cumulative)", font=dict(size=16)),
-                                     yaxis=dict(title="Snowfall (in)", rangemode="tozero", **AXIS_STYLE), xaxis=dict(tickformat="%a %m/%d %I%p", **AXIS_STYLE),
-                                     height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"))
-                st.plotly_chart(fig_sp, use_container_width=True)
-                finals = {nm: float(y[-1]) for nm, y in sp_totals.items()}
-                st.caption("Totals over the whole forecast: " + " · ".join(f"{nm} {v:.1f} in" for nm, v in finals.items())
-                           + f" — a spread of {max(finals.values()) - min(finals.values()):.1f} in from the ratio alone, before any forecast error in the model's liquid amount. "
-                           "In western-U.S. snow-board data (Veals et al. 2025) Kuchera ran high and Cobb had almost no skill, while a plain 12-13:1 did about as well as the NWS forecast; "
-                           "none of this has been checked against Ohio observations.")
-
     tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 Hourly Time-Series", "📊 Daily Distribution Spread", "📋 Consensus Summary Table", "🔲 Hourly Grid", "📉 Trends"])
 
     # --- TAB 1: HOURLY TIME-SERIES ---
@@ -2582,6 +2559,29 @@ if view == "Forecast":
             legend=dict(orientation="h", yanchor="bottom", y=-0.55, xanchor="center", x=0.5)
         )
         st.plotly_chart(fig_hourly, use_container_width=True)
+
+        if selected_var_key in SNOW_DERIVED_VARS:
+            with st.expander("Snowfall method spread (Grand Ensemble median)", expanded=False):
+                sp_times, sp_totals = snow_method_spread(dict_ens)
+                if len(sp_totals) >= 2:
+                    stack = np.vstack(list(sp_totals.values()))
+                    fig_sp = go.Figure()
+                    fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.max(axis=0), mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False))
+                    fig_sp.add_trace(go.Scatter(x=sp_times, y=stack.min(axis=0), mode="lines", line=dict(width=0), fill="tonexty",
+                                                fillcolor="rgba(128,128,128,0.25)", hoverinfo="skip", name="Range of methods"))
+                    for i, (nm, y) in enumerate(sp_totals.items()):
+                        fig_sp.add_trace(go.Scatter(x=sp_times, y=y, mode="lines", name=nm,
+                                                    line=dict(width=2.5 if nm == "13:1" else 1.5, dash="solid" if ":" in nm else "dot",
+                                                              color=["#0072B2", "#56B4E9", "#009E73", "#E69F00", "#CC79A7"][i % 5])))
+                    fig_sp.update_layout(title=dict(text="Storm-total snowfall by ratio method (Grand Ensemble median, cumulative)", font=dict(size=16)),
+                                         yaxis=dict(title="Snowfall (in)", rangemode="tozero", **AXIS_STYLE), xaxis=dict(tickformat="%a %m/%d %I%p", **AXIS_STYLE),
+                                         height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"))
+                    st.plotly_chart(fig_sp, use_container_width=True)
+                    finals = {nm: float(y[-1]) for nm, y in sp_totals.items()}
+                    st.caption("Totals over the whole forecast: " + " · ".join(f"{nm} {v:.1f} in" for nm, v in finals.items())
+                               + f" — a spread of {max(finals.values()) - min(finals.values()):.1f} in from the ratio alone, before any forecast error in the model's liquid amount. "
+                               "In western-U.S. snow-board data (Veals et al. 2025) Kuchera ran high and Cobb had almost no skill, while a plain 12-13:1 did about as well as the NWS forecast; "
+                               "none of this has been checked against Ohio observations.")
 
 
     # --- TAB 2: DAILY DISTRIBUTION SPREAD ---
