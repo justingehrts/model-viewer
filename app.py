@@ -484,7 +484,10 @@ def generate_mock_data(days=7):
     rrfs_reach = np.arange(len(dates)) < 84
     for var_key, df in dict_det.items():
         if var_key != "precipitation" and "ECMWF Operational" in df.columns:
-            df["RRFS Operational"] = np.where(rrfs_reach, df["ECMWF Operational"] - 0.5, np.nan)
+            rrfs = df["ECMWF Operational"] - 0.5
+            if WEATHER_VARS[var_key].get("daily_agg") == "sum":
+                rrfs = rrfs.clip(lower=0)   # accumulations can't go negative
+            df["RRFS Operational"] = np.where(rrfs_reach, rrfs, np.nan)
 
     dict_ens = {var_key: {} for var_key in WEATHER_VARS}
     run_cycles = {}
@@ -1600,6 +1603,43 @@ def station_now_local(dev_mode, utc_offset_seconds):
     return pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None)) + pd.Timedelta(seconds=utc_offset_seconds)
 
 
+def clock_label(t):
+    """6 AM -> "6a", 12 PM -> "12p" (compact block labels for the accumulation tab)."""
+    return f"{(t.hour % 12) or 12}{'a' if t.hour < 12 else 'p'}"
+
+
+def accumulation_blocks(df, start, window_h, n_blocks):
+    """Per-block totals from an hourly frame (time + value columns). Hourly precipitation/snowfall at a timestamp
+    is the amount that fell in the hour *ending* then, so block k covers stamps in (start + k*window, start + (k+1)*window].
+    A block is NaN for a column unless every hour of it has data. Returns (block starts, DataFrame blocks x columns)."""
+    cols = [c for c in df.columns if c != 'time']
+    starts = [start + pd.Timedelta(hours=window_h * k) for k in range(n_blocks)]
+    rows = []
+    for s in starts:
+        m = (df['time'] > s) & (df['time'] <= s + pd.Timedelta(hours=window_h))
+        part = df.loc[m, cols]
+        rows.append(part.sum(axis=0, min_count=1).where(part.notna().sum(axis=0) >= window_h))
+    return starts, pd.DataFrame(rows, columns=cols).reset_index(drop=True)
+
+
+def running_total(df, start):
+    """Running total since start (same hour-ending convention); NaN where a column has no data."""
+    cols = [c for c in df.columns if c != 'time']
+    vals = df.loc[df['time'] > start, cols]
+    out = vals.cumsum(skipna=True).where(vals.notna())
+    return df.loc[df['time'] > start, 'time'].reset_index(drop=True), out.reset_index(drop=True)
+
+
+def block_exceedance(blocks, thresholds):
+    """Grand Ensemble chance (%) per block of reaching each threshold: equal-share weighted share of members at or above it."""
+    cols = list(blocks.columns)
+    values = blocks.to_numpy(dtype=float)
+    w = equal_share_weights(values, [grand_family_of(c) for c in cols])
+    total = w.sum(axis=1)
+    return {t: np.where(total > 0, 100 * (w * (np.nan_to_num(values, nan=-1) >= t)).sum(axis=1) / np.where(total > 0, total, 1), np.nan)
+            for t in thresholds}
+
+
 def run_forecast_value(df_runs, target_day, run_day, today, how):
     """One run's temperature forecast for a target day, from Previous Runs
     data (see fetch_previous_runs). The run made on run_day is read from
@@ -2483,7 +2523,12 @@ if view == "Forecast":
             if missing:
                 st.caption(f"Not in this view (no {needs}): {', '.join(missing)}")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 Hourly Time-Series", "📊 Daily Distribution Spread", "📋 Consensus Summary Table", "🔲 Hourly Grid", "📉 Trends"])
+    show_accum = var_cfg.get("daily_agg") == "sum"   # precipitation and the snowfall variants
+    tab_labels = ["📈 Hourly Time-Series", "📊 Daily Distribution Spread", "📋 Consensus Summary Table", "🔲 Hourly Grid", "📉 Trends"]
+    if show_accum:
+        tab_labels.append("💧 Accumulation")
+    tabs = st.tabs(tab_labels)
+    tab1, tab2, tab3, tab4, tab5 = tabs[:5]
 
     # --- TAB 1: HOURLY TIME-SERIES ---
     with tab1:
@@ -2998,6 +3043,106 @@ if view == "Forecast":
                 st.caption("The Grand Ensemble trend covers daily highs and lows only (the archive doesn't keep hourly members).")
             elif not has_ens_trend and not dev_mode and loc_mode == "Airport Code" and airport_input in ARCHIVE_STATIONS:
                 st.caption("The Grand Ensemble trend will appear once the daily forecast archive has a run or two of history.")
+
+
+    # --- TAB 6: ACCUMULATION (PRECIPITATION AND SNOWFALL) ---
+    if show_accum:
+        with tabs[5]:
+            st.subheader(f"{var_cfg['label']} accumulation")
+            dec = var_cfg.get("grid", {}).get("decimals", 2)
+            unit = var_cfg["unit"]
+            now_acc = station_now_local(dev_mode, utc_offset_seconds)
+            first_start = now_acc.ceil('h')                      # the next hour on the clock
+            data_end = df_det_active['time'].max()
+            for _n, _d in dict_ens_active.items():
+                if _n != "Grand Ensemble":
+                    data_end = max(data_end, _d['time'].max())
+            max_offset = int(max(0, min(120, (data_end - first_start) / pd.Timedelta(hours=1) - 3)))
+            c1, c2 = st.columns([1, 3])
+            with c1:
+                window_h = st.radio("Block length", [3, 6, 12, 24], index=1, horizontal=True, format_func=lambda h: f"{h} h", key="acc_window")
+            with c2:
+                if st.session_state.get("acc_offset") not in range(max_offset + 1):
+                    st.session_state["acc_offset"] = 0              # first visit: the next upcoming hour
+                offset = st.select_slider("Start of the first block", options=list(range(max_offset + 1)), key="acc_offset",
+                                          format_func=lambda k: f"{(first_start + pd.Timedelta(hours=k)):%a %b %d %I %p} ({'next hour' if k == 0 else f'+{k} h'})")
+            start = first_start + pd.Timedelta(hours=offset)
+            n_blocks = max(3, int(np.ceil(72 / window_h)))
+            n_blocks = min(n_blocks, int(((data_end - start) / pd.Timedelta(hours=1)) // window_h) or 1)
+            starts, det_blocks = accumulation_blocks(df_det_active, start, window_h, n_blocks)
+
+            def block_label(s):
+                e = s + pd.Timedelta(hours=window_h)
+                return f"{s:%a} {clock_label(s)}–{(e.strftime('%a ') if e.date() != s.date() else '')}{clock_label(e)}"
+            labels = [block_label(s) for s in starts]
+
+            # Ensemble blocks (members) and per-family medians; Grand Ensemble summarized with equal-share weights.
+            fam_blocks, fam_cum, fam_times = {}, {}, None
+            for name in ENS_ORDER:
+                if name == "Grand Ensemble" or name not in dict_ens_active:
+                    continue
+                _, fam_blocks[name] = accumulation_blocks(dict_ens_active[name], start, window_h, n_blocks)
+            grand_df = dict_ens_active.get("Grand Ensemble")
+            if grand_df is not None:
+                _, grand_blocks = accumulation_blocks(grand_df, start, window_h, n_blocks)
+                g = grand_stats(grand_blocks)
+                grand_med, grand_q25, grand_q75 = g[0.5], g[0.25], g[0.75]
+                cum_t, grand_cum = running_total(grand_df, start)
+                gcum = grand_stats(grand_cum)
+            fig_acc = make_subplots(rows=2, cols=1, vertical_spacing=0.18, row_heights=[0.5, 0.5],
+                                    subplot_titles=(f"{window_h}-hour totals ({unit})", f"Running total since {start:%a %b %d %I %p} ({unit})"))
+            if grand_df is not None:
+                fig_acc.add_trace(go.Bar(x=labels, y=grand_med, name="Grand Ensemble (median)", marker_color=model_color("Grand Ensemble"), legendgroup="Grand Ensemble",
+                                         error_y=dict(type="data", symmetric=False, array=np.nan_to_num(grand_q75 - grand_med), arrayminus=np.nan_to_num(grand_med - grand_q25), thickness=1.5),
+                                         hovertemplate="%{x}<br><b>Grand Ensemble</b> median %{y:." + str(dec) + "f} " + unit + "<extra>IQR as error bar</extra>"), row=1, col=1)
+            for col in [c for c in det_blocks.columns]:
+                fig_acc.add_trace(go.Bar(x=labels, y=det_blocks[col], name=col, marker_color=model_color(col), legendgroup=col,
+                                         hovertemplate="%{x}<br><b>" + col + "</b> %{y:." + str(dec) + "f} " + unit + "<extra></extra>"), row=1, col=1)
+            det_t, det_cum = running_total(df_det_active, start)
+            for col in det_cum.columns:
+                fig_acc.add_trace(go.Scatter(x=det_t, y=det_cum[col], mode="lines", name=col, line=dict(color=model_color(col), width=3), legendgroup=col, showlegend=False,
+                                             hovertemplate="%{x|%a %I %p}<br><b>" + col + "</b> %{y:." + str(dec) + "f} " + unit + "<extra></extra>"), row=2, col=1)
+            for name, fb in fam_blocks.items():
+                t_f, cum_f = running_total(dict_ens_active[name], start)
+                fig_acc.add_trace(go.Scatter(x=t_f, y=cum_f.median(axis=1), mode="lines", name=f"{name} (median)", line=dict(color=model_color(name), width=2, dash="dash"),
+                                             legendgroup=name, hovertemplate="%{x|%a %I %p}<br><b>" + name + "</b> median %{y:." + str(dec) + "f} " + unit + "<extra></extra>"), row=2, col=1)
+            if grand_df is not None:
+                fig_acc.add_trace(go.Scatter(x=cum_t, y=gcum[0.75], mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False), row=2, col=1)
+                fig_acc.add_trace(go.Scatter(x=cum_t, y=gcum[0.25], mode="lines", line=dict(width=0), fill="tonexty", fillcolor="rgba(128,128,128,0.2)",
+                                             name="Grand Ensemble IQR", hoverinfo="skip"), row=2, col=1)
+                fig_acc.add_trace(go.Scatter(x=cum_t, y=gcum[0.5], mode="lines", name="Grand Ensemble (median)", line=dict(color=model_color("Grand Ensemble"), width=3.5),
+                                             legendgroup="Grand Ensemble", showlegend=False,
+                                             hovertemplate="%{x|%a %I %p}<br><b>Grand Ensemble</b> median %{y:." + str(dec) + "f} " + unit + "<extra></extra>"), row=2, col=1)
+            for s in starts:   # block edges on the running-total panel
+                fig_acc.add_vline(x=s, line=dict(color="rgba(128,128,128,0.45)", width=1, dash="dot"), row=2, col=1)
+            fig_acc.update_layout(barmode="group", height=820, margin=dict(l=10, r=10, t=60, b=10), hovermode="closest",
+                                  legend=dict(orientation="h", y=-0.08, x=0.5, xanchor="center"))
+            fig_acc.update_yaxes(rangemode="tozero", **AXIS_STYLE)
+            fig_acc.update_xaxes(**AXIS_STYLE)
+            fig_acc.update_xaxes(tickformat="%a %I%p", tickangle=-45, row=2, col=1)
+            st.plotly_chart(fig_acc, use_container_width=True)
+
+            # Table of block totals for every model, plus the Grand Ensemble's chance of reaching a few amounts.
+            table = {"Total": {}}
+            rows = {}
+            for col in det_blocks.columns:
+                rows[col] = det_blocks[col].to_numpy()
+            for name, fb in fam_blocks.items():
+                rows[f"{name} (median)"] = fb.median(axis=1).to_numpy()
+            if grand_df is not None:
+                rows["Grand Ensemble (median)"] = grand_med
+            df_tab = pd.DataFrame(rows, index=labels).T.astype(float)
+            df_tab["Total"] = df_tab.sum(axis=1, min_count=1).where(df_tab.notna().all(axis=1))
+            st.dataframe(df_tab.map(lambda v: "—" if pd.isna(v) else f"{v:.{dec}f}"), use_container_width=True)
+            if grand_df is not None:
+                thresholds = (1, 3, 6) if var_cfg["label"].startswith("Snowfall") else (0.1, 0.25, 0.5)
+                ex = block_exceedance(grand_blocks, thresholds)
+                df_ex = pd.DataFrame({f"≥ {t:g} {unit}": v for t, v in ex.items()}, index=labels).T.astype(float)
+                st.caption("Grand Ensemble chance of reaching each amount within a block (each ensemble family an equal share):")
+                st.dataframe(df_ex.map(lambda v: "—" if pd.isna(v) else f"{v:.0f}%"), use_container_width=True)
+            st.caption(f"Blocks are fixed {window_h}-hour windows starting at the hour you pick; the first is the next full hour by default. "
+                       "A value stamped 7 PM is the amount that fell from 6 to 7 PM, so the 7 PM–1 AM block adds the stamps 8 PM through 1 AM. "
+                       "A model that ends before a block does (RRFS, for example) shows a dash for it rather than a partial total.")
 
 
 # ==============================================================================
