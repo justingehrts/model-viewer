@@ -932,6 +932,109 @@ def fetch_archive_daily(station, utc_offset_seconds):
     df["family"] = df["model_slug"].map(ENS_NAME_MAP)
     return df.dropna(subset=["family"])
 
+@st.cache_data(ttl=3600)
+def fetch_archive_scores(station):
+    """Per-run CRPS scores from the forecast archive (scores/<station>_temperature.csv). Raises on a failed request."""
+    res = requests.get(f"{ARCHIVE_RAW_URL}/scores/{station}_temperature.csv", timeout=15)
+    res.raise_for_status()
+    df = pd.read_csv(io.StringIO(res.text))
+    df["issued"] = pd.to_datetime(df["issued_utc"], utc=True).dt.tz_localize(None)
+    slug_to_det = {slug: name for name, slug in DET_MODEL_SLUGS.items()}
+    df["model"] = np.where(df["kind"] == "deterministic", df["model_slug"].map(slug_to_det),
+                           df["model_slug"].map(ENS_NAME_MAP))
+    df["label"] = np.where(df["kind"] == "ensemble", df["model"].astype(str) + " (ensemble)", df["model"].astype(str))
+    return df.dropna(subset=["model"])
+
+
+def skill_weights(scores, power=2):
+    """Suggested Grand Ensemble family weights per lead bucket: proportional to 1 / CRPS^power of each family,
+    from the (window-filtered) ensemble rows of the scores table. Returns a DataFrame families x buckets (fractions)."""
+    ens = scores[scores["kind"] == "ensemble"]
+    mean_crps = ens.assign(w=ens["n"] * ens["crps"]).groupby(["model", "lead_bucket"]).agg(w=("w", "sum"), n=("n", "sum"))
+    crps = (mean_crps["w"] / mean_crps["n"]).unstack("lead_bucket")
+    raw = 1.0 / crps ** power
+    return raw / raw.sum(axis=0)
+
+
+def render_verification(station):
+    """Verification view: how each model's temperature forecast has scored against observed temperatures."""
+    st.title("✅ Forecast Verification")
+    if station not in ARCHIVE_STATIONS:
+        st.info(f"Verification history is only archived for {', '.join(sorted(ARCHIVE_STATIONS))} so far. "
+                "Enter that airport code in the sidebar (and press Load / Update).")
+        return
+    try:
+        scores = fetch_archive_scores(station)
+    except Exception as e:
+        st.error(f"The verification archive couldn't be read: `{e}`")
+        return
+    if scores.empty:
+        st.info("No scored forecasts in the archive yet.")
+        return
+    st.caption(f"{station} air temperature (°F), every model's forecasts scored against the station's observed temperatures "
+               "(from the daily archive job). Lower is better. Single runs are scored by their error; ensembles by CRPS, which also "
+               "rewards a well-sized spread, so an ensemble beating a single run is partly that.")
+    window = st.radio("Runs included", ["Last 7 days", "Last 14 days", "Last 30 days", "All"], index=3, horizontal=True, key="verif_window")
+    days = {"Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30}.get(window)
+    latest = scores["issued"].max()
+    sc = scores if days is None else scores[scores["issued"] >= latest - pd.Timedelta(days=days)]
+    buckets = [b for b in ("day1-2", "day3-5", "day6+") if b in set(sc["lead_bucket"])]
+    sc = sc.assign(w=sc["n"] * sc["crps"])
+    agg = sc.groupby(["label", "model", "kind", "lead_bucket"]).agg(w=("w", "sum"), n=("n", "sum"), runs=("issued", "nunique")).reset_index()
+    agg["score"] = agg["w"] / agg["n"]
+    st.caption(f"{sc['issued'].nunique()} forecast runs, {sc['issued'].min():%b %d} – {sc['issued'].max():%b %d}. "
+               "Lead buckets: day 1–2, day 3–5, day 6 and beyond.")
+
+    order = list(DET_MODEL_SLUGS) + ENS_FAMILIES
+    fig = go.Figure()
+    for model in order:
+        for kind in ("deterministic", "ensemble"):
+            part = agg[(agg["model"] == model) & (agg["kind"] == kind)].set_index("lead_bucket").reindex(buckets)
+            if part["score"].notna().any():
+                fig.add_trace(go.Bar(
+                    x=[{"day1-2": "Days 1–2", "day3-5": "Days 3–5", "day6+": "Day 6+"}[b] for b in buckets], y=part["score"],
+                    name=model if kind == "deterministic" else f"{model} (ensemble)", marker_color=model_color(model),
+                    marker_pattern_shape="" if kind == "deterministic" else "/",
+                    hovertemplate="%{x}<br><b>" + (model if kind == "deterministic" else f"{model} (ensemble)") + "</b> %{y:.2f}°F<extra></extra>"))
+    fig.update_layout(barmode="group", title=dict(text="Average forecast error by lead time (°F)", font=dict(size=18)),
+                      yaxis=dict(title="Error / CRPS (°F)", rangemode="tozero", **AXIS_STYLE), xaxis=dict(**AXIS_STYLE), height=420,
+                      margin=dict(l=10, r=10, t=60, b=10), legend=dict(orientation="h", y=-0.15, x=0.5, xanchor="center"))
+    st.plotly_chart(fig, use_container_width=True)
+    table = agg.pivot_table(index="label", columns="lead_bucket", values="score").reindex(columns=buckets)
+    table = table.reindex([l for m in order for l in (m, f"{m} (ensemble)") if l in table.index])
+    lead_names = {"day1-2": "Days 1–2", "day3-5": "Days 3–5", "day6+": "Day 6+"}
+    table = table.rename(columns=lead_names).rename_axis(index="Model", columns=None)
+    st.dataframe(table.map(lambda v: "—" if pd.isna(v) else f"{v:.2f}"), use_container_width=True)
+
+    # Trend by run for one lead bucket: is a model's skill steady or one lucky pattern?
+    lead_pick = st.radio("Score over time for", buckets, horizontal=True, key="verif_lead",
+                         format_func=lambda b: {"day1-2": "Days 1–2", "day3-5": "Days 3–5", "day6+": "Day 6+"}[b])
+    by_run = sc[sc["lead_bucket"] == lead_pick]
+    fig_t = go.Figure()
+    for label in by_run["label"].unique():
+        part = by_run[by_run["label"] == label].sort_values("issued")
+        model = part["model"].iloc[0]
+        fig_t.add_trace(go.Scatter(x=part["issued"], y=part["crps"], mode="lines+markers", name=label,
+                                   line=dict(color=model_color(model), width=2, dash="dash" if "(ensemble)" in label else "solid"), marker=dict(size=4)))
+    fig_t.update_layout(title=dict(text="Score of each forecast run (UTC issue time)", font=dict(size=16)),
+                        yaxis=dict(title="°F", rangemode="tozero", **AXIS_STYLE), xaxis=dict(tickformat="%b %d", **AXIS_STYLE), height=360,
+                        margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.2, x=0.5, xanchor="center"))
+    st.plotly_chart(fig_t, use_container_width=True)
+
+    st.subheader("Skill-weighted Grand Ensemble (experiment)")
+    w = skill_weights(sc)
+    if not w.empty:
+        w = w.reindex(index=[f for f in ENS_FAMILIES if f in w.index], columns=buckets)
+        st.caption("Today the Grand Ensemble gives each family an equal share (25% each). Weighting each family by 1 / error² over the runs above "
+                   "would give these shares instead:")
+        w = w.rename(columns={"day1-2": "Days 1–2", "day3-5": "Days 3–5", "day6+": "Day 6+"}).rename_axis(index="Family", columns=None)
+        st.dataframe(w.map(lambda v: "—" if pd.isna(v) else f"{100 * v:.0f}%"), use_container_width=True)
+        st.caption("Backtest (Nov 3 – Dec 4, 29 runs, each run scored with weights learned from the other runs; `research/skill_weights/analyze.py`): "
+                   "skill weights cut the Grand Ensemble's CRPS from 1.25 to 1.15 °F at days 1–2 and from 1.61 to 1.49 at days 3–5, with little change at day 6+. "
+                   "Also removing each family's average bias helped a little more at days 1–5. One month in one season is a short record, "
+                   "so this is a preview, not a reason to switch yet.")
+
+
 def generate_mock_normals():
     """Synthetic daily normals for Dev Mode (same shape as fetch_daily_normals)."""
     keys = pd.date_range("2020-01-01", "2020-12-31").strftime("%m-%d")
@@ -2301,7 +2404,7 @@ st.markdown("Comparing deterministic operational runs against **197 probabilisti
 
 with st.sidebar:
     # Outside the form so switching views is instant.
-    view = st.radio("View", ["Forecast", "Hazards"], horizontal=True, key="view")
+    view = st.radio("View", ["Forecast", "Hazards", "Verification"], horizontal=True, key="view")
     st.header("⚙️ Location & Forecast Controls")
     
     with st.form("forecast_controls_form"):
@@ -2392,6 +2495,10 @@ with st.sidebar:
             horizontal=True
         )
         tick_interval_hours = 6 if tick_interval_label == "6 Hours" else 12
+
+if view == "Verification":
+    render_verification(airport_input if loc_mode == "Airport Code" else None)
+    st.stop()
 
 # ==============================================================================
 # ROUTING: DEV MODE VS LIVE FETCH
