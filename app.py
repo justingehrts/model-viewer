@@ -1470,12 +1470,25 @@ def grand_family_of(col):
     return next((n for n in ENS_FAMILIES if col.startswith(f"{n}_")), col)
 
 
-def equal_share_weights(values, families):
+# Optional skill weighting of the Grand Ensemble's family shares (temperature only; set per run from the sidebar toggle).
+# shares: {lead bucket: {family: share}}; ref: the forecast's reference "now" (naive station-local) that lead times count from.
+SKILL_STATE = {"shares": None, "ref": None}
+SKILL_BUCKET_EDGES_H = (48, 120)   # day 1-2, day 3-5, day 6+ (same buckets as the archive scores)
+
+
+def skill_bucket(hours):
+    return "day1-2" if hours < SKILL_BUCKET_EDGES_H[0] else ("day3-5" if hours < SKILL_BUCKET_EDGES_H[1] else "day6+")
+
+
+def equal_share_weights(values, families, row_hours=None):
     """Member weights for the Grand Ensemble: every model family present in a
     row gets an equal share, split evenly across its non-missing members, so a
     64-member family doesn't outvote a 31-member one. values is a (rows,
     members) array; families gives each column's family. Missing values get
-    weight 0, and a family with no data in a row drops out of that row."""
+    weight 0, and a family with no data in a row drops out of that row.
+    With skill weighting on (SKILL_STATE) and row_hours (each row's lead time in
+    hours) given, the family shares follow the skill shares for that lead bucket
+    instead of being equal, renormalized over the families present."""
     values = np.asarray(values, dtype=float)
     valid = ~np.isnan(values)
     fams = list(dict.fromkeys(families))
@@ -1483,7 +1496,29 @@ def equal_share_weights(values, families):
     counts = np.stack([valid[:, fam_idx == i].sum(axis=1) for i in range(len(fams))], axis=1)
     per_member = np.where(counts > 0, 1.0 / np.maximum(counts, 1), 0.0)
     n_present = np.maximum((counts > 0).sum(axis=1), 1)
+    shares = SKILL_STATE["shares"]
+    if shares is not None and row_hours is not None:
+        fam_share = np.ones(counts.shape)
+        for r, h in enumerate(np.asarray(row_hours, dtype=float)):
+            s = shares.get(skill_bucket(h if np.isfinite(h) else 0.0), {})
+            fam_share[r] = [s.get(f, 0.0) for f in fams]
+        fam_share = fam_share * (counts > 0)
+        total = fam_share.sum(axis=1, keepdims=True)
+        fam_share = np.where(total > 0, fam_share / np.where(total > 0, total, 1), (counts > 0) / n_present[:, None])
+        return valid * per_member[:, fam_idx] * fam_share[:, fam_idx]
     return valid * per_member[:, fam_idx] / n_present[:, None]
+
+
+def row_lead_hours(df):
+    """Lead time in hours for each row of a member frame (a 'time' column, or a date-like index for daily frames,
+    taken at local noon), counted from SKILL_STATE["ref"]. None when skill weighting is off or the rows aren't dated."""
+    if SKILL_STATE["shares"] is None or SKILL_STATE["ref"] is None:
+        return None
+    try:
+        t = pd.to_datetime(df["time"]) if "time" in df.columns else pd.to_datetime(pd.Index(df.index)) + pd.Timedelta(hours=12)
+        return ((pd.Series(np.asarray(t)) - SKILL_STATE["ref"]).dt.total_seconds() / 3600).to_numpy()
+    except Exception:
+        return None
 
 
 def weighted_quantile_rows(values, weights, q):
@@ -1508,7 +1543,7 @@ def grand_stats(df_members, quantiles=(0.25, 0.5, 0.75)):
     columns (rows = hours or days). Returns {q: array, "mean": array}."""
     cols = [c for c in df_members.columns if c not in ('time', 'date')]
     values = df_members[cols].to_numpy(dtype=float)
-    weights = equal_share_weights(values, [grand_family_of(c) for c in cols])
+    weights = equal_share_weights(values, [grand_family_of(c) for c in cols], row_hours=row_lead_hours(df_members))
     stats = {q: weighted_quantile_rows(values, weights, q) for q in quantiles}
     total = weights.sum(axis=1)
     stats["mean"] = np.where(total > 0, np.nansum(values * weights, axis=1) / np.where(total > 0, total, 1), np.nan)
@@ -1667,7 +1702,8 @@ def get_grand_ensemble_median_at_time(dict_ens_var, target_time):
     if not pooled_values:
         return None, None
     values = np.array([pooled_values], dtype=float)
-    weights = equal_share_weights(values, pooled_families)
+    hours = [(target_time - SKILL_STATE['ref']).total_seconds() / 3600] if SKILL_STATE['ref'] is not None else None
+    weights = equal_share_weights(values, pooled_families, row_hours=hours)
     return float(weighted_quantile_rows(values, weights, 0.5)[0]), matched_time
 
 
@@ -2479,6 +2515,21 @@ with st.sidebar:
                         st.caption(f"NCEI hourly normals unavailable (daily charts still use normals): {e}")
     if not show_normals:
         normals_df, normals_hourly = None, None
+
+    # Skill-weighted Grand Ensemble (experiment): air temperature at stations with an archive of scored forecasts.
+    # Outside the form so it toggles instantly; the family shares come from the archive's scores (see the Verification view).
+    SKILL_STATE["shares"], SKILL_STATE["ref"] = None, None
+    skill_note = None
+    if view == "Forecast" and selected_var_key == "temperature_2m" and loc_mode == "Airport Code" and airport_input in ARCHIVE_STATIONS:
+        if st.toggle("Weight Grand Ensemble by past skill", value=False, key="skill_weighted",
+                     help="Instead of an equal share per family, weight EPS, AIFS, GEFS and WeatherNext by how well each has verified at this "
+                          "airport (1 / error²), separately for days 1–2, 3–5 and 6+. Experimental; see the Verification view."):
+            try:
+                shares_df = skill_weights(fetch_archive_scores(airport_input))
+                SKILL_STATE["shares"] = {b: shares_df[b].dropna().to_dict() for b in shares_df.columns}
+                skill_note = shares_df
+            except Exception as e:
+                st.caption(f"Skill weights unavailable ({e}); using equal shares.")
     
     st.divider()
     if st.button("🔄 Force Clear Cache & Refresh", use_container_width=True):
@@ -2530,8 +2581,14 @@ if not dev_mode and (det_err or dict_det[selected_var_key].empty):
     st.info("💡 **Tip:** Switch on '🛠️ Dev Mode' in the sidebar to test layout & charts offline without hitting API rate limits.")
     st.stop()
 
+if SKILL_STATE["shares"] is not None:
+    SKILL_STATE["ref"] = station_now_local(dev_mode, utc_offset_seconds)   # lead times count from here
+
 # Display Model Run Cycles in Sidebar
 with st.sidebar:
+    if skill_note is not None:
+        st.caption("🎯 Grand Ensemble weighted by past skill (days 1–2): " + ", ".join(
+            f"{f} {100 * v:.0f}%" for f, v in skill_note["day1-2"].sort_values(ascending=False).items()))
     st.caption(f"🕒 **Last API Fetch:** {fetch_time}")
     st.markdown("**Model Run Cycles Loaded:**")
     
