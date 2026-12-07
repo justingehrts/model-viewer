@@ -2689,6 +2689,9 @@ if view == "Forecast":
     # ==============================================================================
 
     st.caption(
+        "Grand Ensemble weights each ensemble family (EPS, AIFS, GEFS, WeatherNext) by its past skill at this airport "
+        "(shares shown in the sidebar; days 1–2, 3–5 and 6+ each have their own), regardless of how many members it has."
+        if SKILL_STATE["shares"] is not None else
         "Grand Ensemble gives each ensemble family (EPS, AIFS, GEFS, WeatherNext) an equal share, "
         "regardless of how many members it has."
     )
