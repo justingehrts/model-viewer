@@ -683,19 +683,35 @@ def get_current_conditions(airport_code):
 # LAYER 1: LIVE DATA INGESTION (CACHED FOR 1 HOUR)
 # ==============================================================================
 
-def fetch_deterministic_data(lat, lon, days=7):
+def fetch_deterministic_data(lat, lon, days=7, include_snow=True):
     """Fetches explicit operational deterministic runs for ECMWF IFS, GFS, and
     NBM. Returns (dict_det, fetch_time, det_run_cycles, error, utc_offset_seconds).
     Failures are returned here but never cached (see _fetch_deterministic_cached),
     so the next rerun tries again instead of showing the error for an hour."""
     try:
-        return _fetch_deterministic_cached(lat, lon, days)
+        return _fetch_deterministic_cached(lat, lon, days, include_snow)
     except Exception as e:
         return {var_key: pd.DataFrame() for var_key in WEATHER_VARS}, "", {}, str(e), 0
 
 
+def check_open_meteo(res):
+    """Like raise_for_status(), but a 429 says which Open-Meteo limit was hit (its JSON "reason") and what the
+    free tier allows, instead of a bare "429 Too Many Requests"."""
+    if res.status_code == 429:
+        try:
+            reason = res.json().get("reason", "")
+        except Exception:
+            reason = ""
+        window = res.headers.get("X-RateLimit-Window")
+        limit = res.headers.get("X-RateLimit-Limit")
+        extra = f" (limit {limit} per {window} s)" if limit and window else ""
+        hint = " The daily count resets at 00:00 UTC (7 PM Eastern)." if "daily" in reason.lower() else ""
+        raise RuntimeError(f"Open-Meteo rate limit: {reason or 'too many requests'}{extra}.{hint}")
+    res.raise_for_status()
+
+
 @st.cache_data(ttl=3600)
-def _fetch_deterministic_cached(lat, lon, days):
+def _fetch_deterministic_cached(lat, lon, days, include_snow=True):
     """Cached body of fetch_deterministic_data. Raises on failure:
     st.cache_data doesn't cache exceptions, only successful results."""
     url = "https://api.open-meteo.com/v1/forecast"
@@ -720,7 +736,7 @@ def _fetch_deterministic_cached(lat, lon, days):
     }
 
     res = requests.get(url, params=params, timeout=10)
-    res.raise_for_status()
+    check_open_meteo(res)
     data = res.json()
 
     hourly = data["hourly"]
@@ -743,6 +759,8 @@ def _fetch_deterministic_cached(lat, lon, days):
     # Snowfall inputs: separate request so a failure only costs snowfall.
     snow_hourly = None
     try:
+        if not include_snow:
+            raise RuntimeError("snow inputs skipped")   # the snow request is by far the most expensive; only fetched for snowfall
         res_snow = requests.get(url, params={**params, "hourly": ",".join(SNOW_INPUT_PARAMS)}, timeout=10)
         res_snow.raise_for_status()
         snow_hourly = res_snow.json()["hourly"]
@@ -761,7 +779,7 @@ def _fetch_deterministic_cached(lat, lon, days):
     return dict_det, fetch_time, det_run_cycles, None, utc_offset_seconds
 
 @st.cache_data(ttl=3600)
-def fetch_ensemble_data(lat, lon, days=7):
+def fetch_ensemble_data(lat, lon, days=7, include_snow=True):
     """Fetches probabilistic ensemble members across EPS, AIFS, GEFS, WeatherNext."""
     url = "https://ensemble-api.open-meteo.com/v1/ensemble"
     models = ["ecmwf_ifs025", "ecmwf_aifs025", "gfs_seamless", "google_weathernext2_ensemble"]
@@ -794,7 +812,13 @@ def fetch_ensemble_data(lat, lon, days=7):
         try:
             res = requests.get(url, params=params, timeout=15)
             if res.status_code != 200:
-                errors.append(f"{nickname}: HTTP {res.status_code}")
+                reason = ""
+                if res.status_code == 429:
+                    try:
+                        reason = ": " + res.json().get("reason", "rate limit")
+                    except Exception:
+                        reason = ": rate limit"
+                errors.append(f"{nickname}: HTTP {res.status_code}{reason}")
                 continue
 
             data = res.json()
@@ -825,8 +849,10 @@ def fetch_ensemble_data(lat, lon, days=7):
 
             # Snowfall inputs: separate request so a model that rejects the
             # pressure-level fields still keeps its other variables.
-            time.sleep(0.15)
             try:
+                if not include_snow:
+                    raise RuntimeError("snow inputs skipped")
+                time.sleep(0.15)
                 res_snow = requests.get(url, params={**params, "hourly": ",".join(SNOW_INPUT_PARAMS)}, timeout=15)
                 res_snow.raise_for_status()
                 snow_hourly = res_snow.json()["hourly"]
@@ -889,7 +915,7 @@ def _fetch_previous_runs_cached(lat, lon):
             if attempt == 1:
                 raise
             time.sleep(2)
-    res.raise_for_status()
+    check_open_meteo(res)
     hourly = res.json()["hourly"]
     runs = {}
     for model_name, slug in DET_MODEL_SLUGS.items():
@@ -1223,7 +1249,7 @@ def _fog_request(url, params):
             if attempt == 2:
                 raise
             time.sleep(2 + 2 * attempt)
-    res.raise_for_status()
+    check_open_meteo(res)
     data = res.json()
     return data["hourly"], data.get("hourly_units", {})
 
@@ -2566,13 +2592,16 @@ if dev_mode:
     drizzle_inputs, drizzle_errors = generate_mock_drizzle_inputs()
 else:
     with st.spinner("Fetching multi-model ensemble payloads..."):
-        dict_det, fetch_time, det_run_cycles, det_err, utc_offset_seconds = fetch_deterministic_data(lat, lon, days=forecast_days)
-        dict_ens, run_cycles, ens_errs = fetch_ensemble_data(lat, lon, days=forecast_days)
+        # Snowfall inputs cost ~5x the rest of a load in Open-Meteo's rate-limit units, so they're fetched only for the snowfall view.
+        want_snow = selected_var_key in SNOW_DERIVED_VARS
+        dict_det, fetch_time, det_run_cycles, det_err, utc_offset_seconds = fetch_deterministic_data(lat, lon, days=forecast_days, include_snow=want_snow)
+        dict_ens, run_cycles, ens_errs = fetch_ensemble_data(lat, lon, days=forecast_days, include_snow=want_snow)
         prev_runs, prev_runs_err = fetch_previous_runs(lat, lon)
         archive_station = airport_input if loc_mode == "Airport Code" else None
         archive_daily = (fetch_archive_daily(archive_station, utc_offset_seconds)
                          if archive_station in ARCHIVE_STATIONS else pd.DataFrame())
-        fog_inputs, fog_errors = fetch_fog_inputs(lat, lon)
+        # Hazards view only (several extra requests, the fog ones include a 31-member ensemble).
+        fog_inputs, fog_errors = fetch_fog_inputs(lat, lon) if view == "Hazards" else ({}, [])
         # Only the Hazards view uses these (6 small requests, cached for an hour).
         drizzle_inputs, drizzle_errors = fetch_drizzle_inputs(lat, lon) if view == "Hazards" else ({}, [])
 
