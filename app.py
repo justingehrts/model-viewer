@@ -954,6 +954,10 @@ def fetch_archive_daily(station, utc_offset_seconds):
     df = df[df["kind"] == "ensemble"].copy()
     issued_local = pd.to_datetime(df["issued_utc"], utc=True).dt.tz_localize(None) + pd.Timedelta(seconds=utc_offset_seconds)
     df["run_day"] = issued_local.dt.normalize()
+    # Model-cycle timing drifts by an hour, so two archived runs can land on the same station-local date (e.g. 04:00Z and
+    # 05:00Z in winter). Keep only the latest run of each day, otherwise members repeat and the Grand Ensemble stats break.
+    issued_utc = pd.to_datetime(df["issued_utc"], utc=True)
+    df = df[issued_utc == issued_utc.groupby(df["run_day"]).transform("max")].copy()
     df["target_day"] = pd.to_datetime(df["local_date"])
     df["family"] = df["model_slug"].map(ENS_NAME_MAP)
     return df.dropna(subset=["family"])
