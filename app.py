@@ -694,6 +694,24 @@ def fetch_deterministic_data(lat, lon, days=7, include_snow=True):
         return {var_key: pd.DataFrame() for var_key in WEATHER_VARS}, "", {}, str(e), 0
 
 
+class _SnowSkipped(Exception):
+    """Raised to skip the (expensive) snowfall-input request when it isn't needed."""
+
+
+def get_with_retry(url, params, timeout, tries=2):
+    """requests.get that retries once, after a short pause, on a timeout, a connection error or a 5xx reply, so a
+    hiccup doesn't silently drop a model for the hour. A 429 is returned as is (retrying won't help)."""
+    for attempt in range(tries):
+        try:
+            res = requests.get(url, params=params, timeout=timeout)
+            if res.status_code < 500 or attempt == tries - 1:
+                return res
+        except requests.RequestException:
+            if attempt == tries - 1:
+                raise
+        time.sleep(1.5)
+
+
 def check_open_meteo(res):
     """Like raise_for_status(), but a 429 says which Open-Meteo limit was hit (its JSON "reason") and what the
     free tier allows, instead of a bare "429 Too Many Requests"."""
@@ -778,8 +796,17 @@ def _fetch_deterministic_cached(lat, lon, days, include_snow=True):
     fetch_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return dict_det, fetch_time, det_run_cycles, None, utc_offset_seconds
 
-@st.cache_data(ttl=3600)
 def fetch_ensemble_data(lat, lon, days=7, include_snow=True):
+    """Fetches the ensemble families (see _fetch_ensemble_cached). If any family failed to load (a rate limit, a timeout),
+    the cache is cleared so the next rerun tries again, instead of showing a result with models missing for the whole hour."""
+    result = _fetch_ensemble_cached(lat, lon, days, include_snow)
+    if any("snowfall" not in e for e in result[2]):
+        _fetch_ensemble_cached.clear()
+    return result
+
+
+@st.cache_data(ttl=3600)
+def _fetch_ensemble_cached(lat, lon, days=7, include_snow=True):
     """Fetches probabilistic ensemble members across EPS, AIFS, GEFS, WeatherNext."""
     url = "https://ensemble-api.open-meteo.com/v1/ensemble"
     models = ["ecmwf_ifs025", "ecmwf_aifs025", "gfs_seamless", "google_weathernext2_ensemble"]
@@ -810,7 +837,7 @@ def fetch_ensemble_data(lat, lon, days=7, include_snow=True):
         }
 
         try:
-            res = requests.get(url, params=params, timeout=15)
+            res = get_with_retry(url, params, 15)
             if res.status_code != 200:
                 reason = ""
                 if res.status_code == 429:
@@ -851,7 +878,7 @@ def fetch_ensemble_data(lat, lon, days=7, include_snow=True):
             # pressure-level fields still keeps its other variables.
             try:
                 if not include_snow:
-                    raise RuntimeError("snow inputs skipped")
+                    raise _SnowSkipped()
                 time.sleep(0.15)
                 res_snow = requests.get(url, params={**params, "hourly": ",".join(SNOW_INPUT_PARAMS)}, timeout=15)
                 res_snow.raise_for_status()
@@ -868,6 +895,8 @@ def fetch_ensemble_data(lat, lon, days=7, include_snow=True):
                 for var_key, df_snow in snow_frames.items():
                     if len(df_snow.columns) > 1:
                         dict_ens[var_key][nickname] = df_snow
+            except _SnowSkipped:
+                pass
             except Exception as e:
                 errors.append(f"{nickname} snowfall: {str(e)}")
 
@@ -2589,6 +2618,7 @@ if dev_mode:
     dict_det, dict_ens, det_run_cycles, run_cycles = generate_mock_data(days=forecast_days)
     fetch_time = "OFFLINE DEV MODE"
     det_err = None
+    ens_errs = []
     utc_offset_seconds = 0  # Dev Mode's mock times use this machine's clock
     prev_runs, prev_runs_err = generate_mock_previous_runs(), None
     archive_daily = pd.DataFrame()
@@ -2720,6 +2750,22 @@ if view == "Forecast":
     # ==============================================================================
     # LAYER 4: PLOTLY VISUALIZATIONS
     # ==============================================================================
+
+    # Say which models are missing from this view and why: a failed request (rate limit, timeout) versus a model that
+    # simply doesn't provide this variable (e.g. AIFS and WeatherNext have no wind gusts).
+    if not dev_mode:
+        missing_det = [n for n in DET_MODEL_SLUGS if n not in df_det_active.columns]
+        missing_ens = [n for n in ENS_FAMILIES if n not in dict_ens[selected_var_key]]
+        failed, no_data = [], []
+        for n in missing_ens:
+            err = next((e for e in ens_errs if e.startswith(f"{n}:")), None)
+            (failed if err else no_data).append(f"{n} ({err.split(': ', 1)[1]})" if err else n)
+        no_data += missing_det
+        if failed:
+            st.warning("Not loaded this time: " + "; ".join(failed) + ". Reload (or Force Clear Cache & Refresh) to try again.")
+        if no_data:
+            snow_note = " Snowfall also needs upper-air fields some models lack." if selected_var_key in SNOW_DERIVED_VARS else ""
+            st.caption(f"No data for {var_cfg['label']} from: {', '.join(no_data)}.{snow_note}")
 
     st.caption(
         "Grand Ensemble weights each ensemble family (EPS, AIFS, GEFS, WeatherNext) by its past skill at this airport "
